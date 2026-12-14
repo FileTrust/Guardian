@@ -41,6 +41,21 @@
       "type": "error"
     },
     {
+      "inputs": [],
+      "name": "OwnershipCannotBeRenounced",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ReentrancyGuardReentrantCall",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ShareVersionChanged",
+      "type": "error"
+    },
+    {
       "anonymous": false,
       "inputs": [
         {
@@ -113,6 +128,25 @@
         }
       ],
       "name": "GuardianPublicShareRegistered",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousOwner",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newOwner",
+          "type": "address"
+        }
+      ],
+      "name": "OwnershipTransferStarted",
       "type": "event"
     },
     {
@@ -530,6 +564,13 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "acceptOwnership",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -991,6 +1032,40 @@
         },
         {
           "internalType": "uint256",
+          "name": "proofEpoch",
+          "type": "uint256"
+        }
+      ],
+      "name": "getEpochOutcome",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "validProof",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "reputationCharged",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "slashCharged",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
           "name": "index",
           "type": "uint256"
         }
@@ -1248,6 +1323,55 @@
         }
       ],
       "name": "getShareProofRecord",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "submitted",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "valid",
+          "type": "bool"
+        },
+        {
+          "internalType": "uint256",
+          "name": "submittedAt",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint32",
+          "name": "keyEpoch",
+          "type": "uint32"
+        },
+        {
+          "internalType": "uint32",
+          "name": "version",
+          "type": "uint32"
+        },
+        {
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "proofEpoch",
+          "type": "uint256"
+        }
+      ],
+      "name": "getVersionedShareProofRecord",
       "outputs": [
         {
           "internalType": "bool",
@@ -1546,6 +1670,19 @@
     },
     {
       "inputs": [],
+      "name": "pendingOwner",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "proofGraceSeconds",
       "outputs": [
         {
@@ -1662,7 +1799,7 @@
       "inputs": [],
       "name": "renounceOwnership",
       "outputs": [],
-      "stateMutability": "nonpayable",
+      "stateMutability": "pure",
       "type": "function"
     },
     {
@@ -2308,6 +2445,30 @@
         }
       ],
       "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint32",
+          "name": "version",
+          "type": "uint32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "submission",
+          "type": "bytes"
+        }
+      ],
+      "name": "submitVersionedSharePossessionProofForBlock",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {

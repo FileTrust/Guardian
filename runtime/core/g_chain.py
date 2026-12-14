@@ -11,6 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
+from core.ft_pre_context import read_pre_context, read_batch_header
 from core.g_secret_files import read_secret_json
 
 import json
@@ -622,7 +623,7 @@ def _send_tx(w3: Web3, sh_account, fn, label: str, extra_gas: int = 80_000) -> d
 _LAST_REWARD_CLAIM_AT = 0.0
 
 
-def claim_guardian_rewards_if_available(w3: Web3, sh_account, label: str = "") -> bool:
+def claim_guardian_rewards_if_available(w3: Web3, sh_account, label: str = "", *, reward_manager=None) -> bool:
     """Withdraw already-credited Guardian rewards as a separate on-chain transaction."""
     global _LAST_REWARD_CLAIM_AT
     if not cfg.AUTO_CLAIM_REWARDS:
@@ -631,7 +632,8 @@ def claim_guardian_rewards_if_available(w3: Web3, sh_account, label: str = "") -
     cooldown = max(0, int(cfg.REWARD_CLAIM_COOLDOWN_SECONDS))
     if cooldown and _LAST_REWARD_CLAIM_AT and now - _LAST_REWARD_CLAIM_AT < cooldown:
         return False
-    reward_manager = load_reward_manager(w3)
+    if reward_manager is None:
+        reward_manager = load_reward_manager(w3)
     if reward_manager is None:
         return False
     try:
@@ -2337,8 +2339,12 @@ def load_local_share_for_epoch(
 
 def load_v2_share_for_epoch(
     epoch: int, file_id_hex: str, n: int, t: int, epoch_index: int, share_version: int = 1,
+    coordinator_address: str | None = None,
 ) -> Tuple[int, int]:
     if getattr(cfg,'DKG_ATTEMPT_PROTOCOL',0)==1:
+        if coordinator_address is not None:
+            from .g_dkg_custody import load_obligated_share
+            return load_obligated_share(cfg, coordinator_address, file_id_hex, epoch, share_version, n, t, epoch_index)
         from .g_dkg_custody import load_active_share
         return load_active_share(cfg,file_id_hex,epoch,share_version,n,t,epoch_index)
     v2_dir = cfg.V2_SHARE_DIR
@@ -2491,6 +2497,12 @@ def submit_partial_onchain(w3, telg, sh_acct, request_id, share_version, share_i
     return receipt.status == 1
 
 
+def _v2_partial_accepted(telg_v2, request_id, guardian, share_index):
+    # A successful transaction can contain an authenticated invalid verdict.
+    result = telg_v2.functions.getV2Partial(int(request_id), guardian).call()
+    return bool(result[0]) and int(result[1]) == int(share_index)
+
+
 def submit_v2_partial_onchain(w3, telg_v2, sh_acct, request_id, share_index, partials) -> bool:
     if not partials:
         return False
@@ -2517,7 +2529,7 @@ def submit_v2_partial_onchain(w3, telg_v2, sh_acct, request_id, share_index, par
     )
     print(f"[PRE G {cfg.SH_INDEX}] submitV2AccessPartial request {request_id} tx: {tx_hash.hex()}")
     print(f"[PRE G {cfg.SH_INDEX}] submitV2AccessPartial request {request_id} status: {receipt.status}")
-    return receipt.status == 1
+    return receipt.status == 1 and _v2_partial_accepted(telg_v2, request_id, sh_acct.address, share_index)
 
 
 def submit_v2_batch_partial_onchain(
@@ -2551,7 +2563,8 @@ def submit_v2_batch_partial_onchain(
         return "retry"
     print(f"[PRE G {cfg.SH_INDEX}] submitV2BatchAccessPartial request {request_id} tx: {tx_hash.hex()}")
     print(f"[PRE G {cfg.SH_INDEX}] submitV2BatchAccessPartial request {request_id} status: {receipt.status}")
-    return "submitted" if receipt.status == 1 else "retry"
+    return "submitted" if receipt.status == 1 and _v2_partial_accepted(
+        telg_v2, request_id, sh_acct.address, share_index) else "retry"
 
 
 def declare_pre_ready_for_request_onchain(
@@ -2654,7 +2667,7 @@ def claim_pre_ready_not_used_onchain(w3, telg, sh_acct, request_id) -> bool:
     return receipt.status == 1
 
 
-def build_job_from_chain(job_id: int, dv, acl, dkg=None, coordinator_v2=None) -> Optional[dict]:
+def _build_legacy_job_from_chain(job_id: int, dv, acl, dkg=None, coordinator_v2=None) -> Optional[dict]:
     (exists, file_id, requester, batch_id, data_id, ts, key_epoch,
      pk_req_x, pk_req_y, indices_req,
      ) = dv.functions.getAccessRequest(job_id).call()
@@ -2770,4 +2783,55 @@ def build_job_from_chain(job_id: int, dv, acl, dkg=None, coordinator_v2=None) ->
         "allowedEpochIndices": allowed_epoch_indices, "allowedGuardians": allowed_guardians,
         "ciphertexts": cts, "requestCidIndices": request_cid_indices,
         "pkReqX": str(int(pk_req_x)), "pkReqY": str(int(pk_req_y)),
+    }
+
+
+def build_job_from_chain(job_id: int, dv, acl, dkg=None, coordinator_v2=None) -> Optional[dict]:
+    supported, context = read_pre_context(acl, dv, job_id)
+    if not supported:
+        return _build_legacy_job_from_chain(job_id, dv, acl, dkg, coordinator_v2)
+    if context is None:
+        return None  # Preparation has not admitted any Guardian work.
+    (exists, file_id, requester, batch_id, data_id, ts, key_epoch,
+     pk_req_x, pk_req_y, indices) = dv.functions.getAccessRequest(int(job_id)).call()
+    if not exists:
+        return None
+    if not acl.functions.isRequesterForFile(file_id, requester).call():
+        return None
+    if int(key_epoch) != int(context['epoch']):
+        raise ValueError('Funded PRE key epoch differs from its original request')
+    header = read_batch_header(dv, batch_id)
+    if bytes(header['fileId']) != bytes(file_id) or int(header['keyEpoch']) != int(key_epoch):
+        raise ValueError('Funded PRE ciphertext origin differs')
+    indices = normalize_uint_list(indices)
+    if not indices:
+        raise ValueError('Funded PRE has no authenticated ciphertext selection')
+    guardians = [Web3.to_checksum_address(row['guardian']) for row in context['shares']]
+    ciphertexts = []
+    for pos, index in enumerate(indices):
+        # Validity/replacement flags describe maintenance today, not this request.
+        record = dv.functions.getEncCidV2(int(index)).call()
+        if int(record[4]) != int(batch_id):
+            raise ValueError('Funded PRE ciphertext belongs to another batch')
+        ciphertexts.append({
+            'cidIndex': int(index), 'C1x': str(int(record[0])), 'C1y': str(int(record[1])),
+            'C2_hex': bytes(record[2]).hex(), 'position_in_request': pos,
+            'pieceIndex': int(record[5]), 'n': int(header['n']), 't': int(header['t']),
+            'label': f'cid_{index}_piece_{int(record[5])}',
+        })
+    mode, x, y = dv.functions.getAccessRequestC1(int(job_id)).call()
+    return {
+        'requestId': int(job_id), 'dkgMode': 'ZKDKG_V2',
+        'fileId': normalize_file_id_hex(file_id), 'requester': Web3.to_checksum_address(requester),
+        'batchId': int(batch_id), 'dataId': data_id, 'ts': int(ts),
+        'keyEpoch': int(context['epoch']), 'shareVersion': int(context['version']),
+        'dkgN': len(guardians), 'dkgT': int(context['threshold']),
+        'epochGuardians': guardians, 'currentGuardians': guardians,
+        'allowedEpochIndices': list(range(1, len(guardians) + 1)), 'allowedGuardians': guardians,
+        'ciphertexts': ciphertexts, 'requestCidIndices': indices,
+        'pkReqX': str(int(pk_req_x)), 'pkReqY': str(int(pk_req_y)),
+        'frozenContext': True, 'originalProtocol': context['protocol'],
+        'originalCoordinator': context['coordinator'], 'originalRewards': context['rewards'],
+        'sharePublicKeys': [(int(row['x']), int(row['y'])) for row in context['shares']],
+        'batchC1': (bool(mode), int(x), int(y)),
     }

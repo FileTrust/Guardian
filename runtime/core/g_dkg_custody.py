@@ -49,3 +49,15 @@ def load_active_share(cfg,file_id,epoch,version,n,t,index):
     except (KeyError,TypeError,ValueError):
         raise RuntimeError('Recovery custody metadata does not match the requested active share') from None
     return index,share
+
+
+def load_obligated_share(cfg, coordinator, file_id, epoch, version, n, t, index):
+    """Read only the exact original on-chain coordinator scope, on this chain.
+
+    This is not a search across deployments. The PRE caller must authenticate
+    the original coordinator and compare the derived point to the funded share.
+    """
+    from types import SimpleNamespace
+    original = SimpleNamespace(ROOT=cfg.ROOT, DKG_RECOVERY=cfg.DKG_RECOVERY,
+                               ZKDKG_COORDINATOR_V2_ADDRESS=coordinator)
+    return load_active_share(original, file_id, epoch, version, n, t, index)

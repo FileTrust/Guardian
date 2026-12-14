@@ -25,6 +25,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core.g_secret_files import read_secret_json
+from core.ft_pre_context import original_pre_contract
 
 from web3 import Web3
 
@@ -51,6 +52,7 @@ from core.g_chain import (
     signal_pre_ready_onchain,
     submit_partial_onchain,
     submit_v2_batch_partial_onchain,
+    submit_v2_partial_onchain,
 )
 from core.g_crypto import (
     BABY_G,
@@ -86,6 +88,41 @@ _MAX_COMPLETED_PRE_RECORDS = 100_000
 _PRE_BUILD_WORKERS = 3
 _FAST_STARTUP_SECONDS = 120.0
 _IDLE_EVENT_CHECK_SECONDS = 30.0
+
+
+def _prove_v2_ciphertexts(job, protocol, share_index, secret, share_public_key):
+    zokrates_bin = _current_zokrates_bin()
+    if not zokrates_available(zokrates_bin):
+        raise RuntimeError(zokrates_missing_message(_ZOKRATES_BIN_CFG))
+    pk_req = (int(job['pkReqX']), int(job['pkReqY']))
+    if not baby_is_on_curve(pk_req):
+        raise ValueError('Requester key is not on Baby Jubjub')
+    partials = []
+    for ciphertext in job['ciphertexts']:
+        c1 = (int(ciphertext['C1x']), int(ciphertext['C1y']))
+        if not baby_is_on_curve(c1):
+            raise ValueError('Original ciphertext is not on Baby Jubjub')
+        d_point = baby_mul(int(secret), c1)
+        r = baby_rand_scalar()
+        e1 = baby_mul(r, BABY_G)
+        e2 = baby_add(d_point, baby_mul(r, pk_req))
+        if e1 is None or e2 is None:
+            raise ValueError('Partial encryption produced infinity')
+        challenge = protocol.functions.computeV2DleqChallenge(
+            int(job['requestId']), int(job['shareVersion']), int(share_index), int(ciphertext['cidIndex']),
+            *c1, *share_public_key, *e1, *e2, *pk_req).call()
+        proof = generate_v2_pre_proof(cfg.ZK_V2_PRE_BUILD_DIR, int(secret), r, share_public_key,
+                                      c1, e1, e2, pk_req, int(challenge), zokrates_bin)
+        partials.append({'cidIndex': int(ciphertext['cidIndex']), 'E1': e1, 'E2': e2,
+                         'proof': v2_proof_struct(proof)})
+    return partials
+
+
+def _claim_pre_rewards(w3, account, job, label):
+    rewards = None
+    if job.get('frozenContext'):
+        rewards = load_contract(w3, job['originalRewards'], str(cfg.resolve_artifact_path(cfg.REWARD_MANAGER_JSON)))
+    return claim_guardian_rewards_if_available(w3, account, label, reward_manager=rewards)
 
 
 def _current_zokrates_bin() -> str:
@@ -309,7 +346,11 @@ def main() -> None:
                 file_id_hex = normalize_file_id_hex(job.get("fileId", cfg.CONFIG_FILE_ID))
                 file_id_bytes = Web3.to_bytes(hexstr=file_id_hex)
 
-                if not acl.functions.isGuardianForFile(file_id_bytes, sh_acct.address).call():
+                if job.get('frozenContext'):
+                    selected = sh_acct.address.lower() in {g.lower() for g in job['epochGuardians']}
+                else:
+                    selected = acl.functions.isGuardianForFile(file_id_bytes, sh_acct.address).call()
+                if not selected:
                     log_state(
                         ("pre-skip", job_id, "not-selected"), file_id_hex,
                         f"[PRE G {cfg.SH_INDEX}] skip job {job_id}: not selected Guardian for fileId={file_id_hex}",
@@ -345,7 +386,7 @@ def main() -> None:
                     if not acl.functions.isRequesterForFile(file_id_bytes, requester).call():
                         log_state(("pre-skip", job_id, "requester-not-allowed"), requester, f"[PRE G {cfg.SH_INDEX}] skip job {job_id}: requester not allowed for file")
                         continue
-                    if not acl.functions.hasRequestedReenc(requester).call():
+                    if not job.get('frozenContext') and not acl.functions.hasRequestedReenc(requester).call():
                         log_state(("pre-skip", job_id, "no-reenc-request"), requester, f"[PRE G {cfg.SH_INDEX}] skip job {job_id}: requester has no reenc request")
                         continue
                 except Exception as e:
@@ -368,15 +409,20 @@ def main() -> None:
 
                 # ---- ZKDKG_V2 Baby Jubjub batch PRE ----
                 if job.get("dkgMode") == "ZKDKG_V2":
-                    if telg_v2 is None or coordinator_v2 is None:
+                    if telg_v2 is None or (not job.get('frozenContext') and coordinator_v2 is None):
                         log_state(
                             ("pre-v2-skip", job_id, "missing-contracts"), True,
                             f"[PRE G {cfg.SH_INDEX}] skip V2 job {job_id}: TElGv2 or ZkDkgCoordinatorV2 is not configured",
                         )
                         continue
 
-                    submitted_count = count_onchain_v2_partials(telg_v2, int(job_id))
-                    if has_v2_partial_for(telg_v2, int(job_id), sh_acct.address):
+                    request_protocol = telg_v2
+                    if job.get('frozenContext'):
+                        request_protocol = original_pre_contract(telg_v2, acl, dv,
+                                                                 {'protocol': job['originalProtocol']})
+
+                    submitted_count = count_onchain_v2_partials(request_protocol, int(job_id))
+                    if has_v2_partial_for(request_protocol, int(job_id), sh_acct.address):
                         log_state(("pre-v2-skip", job_id, "already-submitted-self"), sh_acct.address, f"[PRE G {cfg.SH_INDEX}] skip V2 job {job_id}: already submitted by this Guardian")
                         _mark_pre_completed(pre_job_skip_until, int(job_id))
                         continue
@@ -385,7 +431,7 @@ def main() -> None:
                             ("pre-v2-skip", job_id, "enough-partials"), (submitted_count, dkg_t),
                             f"[PRE G {cfg.SH_INDEX}] skip V2 job {job_id}: already enough V2 partials ({submitted_count}/{dkg_t}), declaring readiness",
                         )
-                        declare_outcome = declare_pre_ready_for_request_onchain(w3, telg_v2, sh_acct, job_id)
+                        declare_outcome = declare_pre_ready_for_request_onchain(w3, request_protocol, sh_acct, job_id)
                         if declare_outcome == "submitted":
                             print(f"[PRE G {cfg.SH_INDEX}] V2 job {job_id}: readiness declared on-chain (threshold already met)")
                         if declare_outcome in {"submitted", "complete"}:
@@ -395,32 +441,37 @@ def main() -> None:
                         continue
 
                     try:
-                        share_index, sk = load_v2_share_for_epoch(key_epoch, file_id_hex, dkg_n, dkg_t, epoch_index, share_version)
+                        share_index, sk = load_v2_share_for_epoch(
+                            key_epoch, file_id_hex, dkg_n, dkg_t, epoch_index, share_version,
+                            coordinator_address=job.get('originalCoordinator'))
                     except FileNotFoundError as e:
                         log_state(("pre-v2-skip", job_id, "missing-share-file"), str(e), f"[PRE G {cfg.SH_INDEX}] skip V2 job {job_id}: {e}")
                         continue
 
                     try:
                         expected_share_public_key = baby_mul(int(sk))
-                        pk_exists, share_pk_x, share_pk_y = coordinator_v2.functions.getV2SharePublicKey(
-                            Web3.to_bytes(hexstr=normalize_file_id_hex(file_id_hex)),
-                            int(key_epoch), int(share_version), int(share_index),
-                        ).call()
-                        if not pk_exists:
-                            print(f"[PRE G {cfg.SH_INDEX}] V2 share public key missing for shareIndex={share_index}; publishing from local finalized share")
-                            if not publish_v2_share_public_key_onchain(
-                                w3, coordinator_v2, sh_acct,
-                                Web3.to_bytes(hexstr=normalize_file_id_hex(file_id_hex)),
-                                int(key_epoch), int(share_index), expected_share_public_key,
-                            ):
-                                raise RuntimeError("V2 share public key not published")
+                        if job.get('frozenContext'):
+                            share_public_key = tuple(job['sharePublicKeys'][int(share_index) - 1])
+                        else:
                             pk_exists, share_pk_x, share_pk_y = coordinator_v2.functions.getV2SharePublicKey(
                                 Web3.to_bytes(hexstr=normalize_file_id_hex(file_id_hex)),
                                 int(key_epoch), int(share_version), int(share_index),
                             ).call()
                             if not pk_exists:
-                                raise RuntimeError("V2 share public key still not published after publish tx")
-                        share_public_key = (int(share_pk_x), int(share_pk_y))
+                                print(f"[PRE G {cfg.SH_INDEX}] V2 share public key missing for shareIndex={share_index}; publishing from local finalized share")
+                                if not publish_v2_share_public_key_onchain(
+                                    w3, coordinator_v2, sh_acct,
+                                    Web3.to_bytes(hexstr=normalize_file_id_hex(file_id_hex)),
+                                    int(key_epoch), int(share_index), expected_share_public_key,
+                                ):
+                                    raise RuntimeError("V2 share public key not published")
+                                pk_exists, share_pk_x, share_pk_y = coordinator_v2.functions.getV2SharePublicKey(
+                                    Web3.to_bytes(hexstr=normalize_file_id_hex(file_id_hex)),
+                                    int(key_epoch), int(share_version), int(share_index),
+                                ).call()
+                                if not pk_exists:
+                                    raise RuntimeError("V2 share public key still not published after publish tx")
+                            share_public_key = (int(share_pk_x), int(share_pk_y))
                         if share_public_key != expected_share_public_key:
                             raise RuntimeError("local V2 share does not match on-chain share public key")
                     except Exception as e:
@@ -431,20 +482,31 @@ def main() -> None:
                         continue
 
                     batch_id = int(job.get("batchId", 0))
-                    try:
-                        batch_c1_exists, batch_c1x, batch_c1y = dv.functions.getV2BatchC1(int(batch_id)).call()
-                    except Exception as e:
-                        log_state(
-                            ("pre-v2-batch-c1-error", int(job_id), int(batch_id)), str(e),
-                            f"[PRE G {cfg.SH_INDEX}] getV2BatchC1 failed for batchId={batch_id}: {e}",
-                        )
-                        batch_c1_exists, batch_c1x, batch_c1y = False, 0, 0
+                    if job.get('frozenContext'):
+                        batch_c1_exists, batch_c1x, batch_c1y = job['batchC1']
+                    else:
+                        try:
+                            batch_c1_exists, batch_c1x, batch_c1y = dv.functions.getV2BatchC1(int(batch_id)).call()
+                        except Exception as e:
+                            log_state(
+                                ("pre-v2-batch-c1-error", int(job_id), int(batch_id)), str(e),
+                                f"[PRE G {cfg.SH_INDEX}] getV2BatchC1 failed for batchId={batch_id}: {e}",
+                            )
+                            batch_c1_exists, batch_c1x, batch_c1y = False, 0, 0
 
                     if not batch_c1_exists:
-                        log_state(
-                            ("pre-v2-batch-c1-missing", int(job_id), int(batch_id)), False,
-                            f"[PRE G {cfg.SH_INDEX}] V2 job {job_id}: batch C1 not found for batchId={batch_id}; waiting for DO setV2BatchC1",
-                        )
+                        # Per-CID mode is immutable for a funded request, even if a
+                        # common C1 is later installed on the batch.
+                        if not job.get('frozenContext'):
+                            log_state(('pre-v2-batch-c1-missing', int(job_id)), False,
+                                      f"[PRE G {cfg.SH_INDEX}] V2 job {job_id}: batch C1 not yet set")
+                            continue
+                        partials = _prove_v2_ciphertexts(job, request_protocol, share_index, sk, share_public_key)
+                        if submit_v2_partial_onchain(w3, request_protocol, sh_acct, job_id, share_index, partials):
+                            _claim_pre_rewards(w3, sh_acct, job, f'claimRewards after V2 PRE job {job_id}')
+                            _mark_pre_completed(pre_job_skip_until, int(job_id))
+                        else:
+                            pre_job_skip_until[int(job_id)] = time.monotonic() + _pre_backoff_seconds()
                         continue
 
                     batch_c1 = (int(batch_c1x), int(batch_c1y))
@@ -509,11 +571,11 @@ def main() -> None:
                         continue
 
                     submit_outcome = submit_v2_batch_partial_onchain(
-                        w3, telg_v2, sh_acct, job_id, share_index, E1, E2, v2_proof_struct(proof_json),
+                        w3, request_protocol, sh_acct, job_id, share_index, E1, E2, v2_proof_struct(proof_json),
                     )
                     if submit_outcome == "submitted":
                         print(f"[PRE G {cfg.SH_INDEX}] V2 job {job_id}: proof-backed batch partial stored on-chain")
-                        claim_guardian_rewards_if_available(w3, sh_acct, f"claimRewards after V2 PRE job {job_id}")
+                        _claim_pre_rewards(w3, sh_acct, job, f"claimRewards after V2 PRE job {job_id}")
                         _mark_pre_completed(pre_job_skip_until, int(job_id))
                     elif submit_outcome == "complete":
                         _mark_pre_completed(pre_job_skip_until, int(job_id))
