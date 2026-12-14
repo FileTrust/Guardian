@@ -87,6 +87,30 @@ def _send_tx(w3: Web3, account, fn, label: str):
     return receipt
 
 
+def _has_function(contract, name):
+    return any(item.get('type') == 'function' and item.get('name') == name
+               for item in contract.abi)
+
+
+def _authenticated_share_public_key(w3, account, share_proof, file_id, epoch, index, item):
+    derived = baby_mul(int(item['share']), BABY_G)
+    if _has_function(share_proof, 'submitVersionedSharePossessionProofForBlock'):
+        # The old registration is a cache, never an authority after refresh.
+        acl = load_contract(w3, share_proof.functions.acl().call(), cfg.ACL_JSON)
+        coordinator = share_proof.functions.coordinatorV2().call()
+        eligible, key_epoch, version, share_index, x, y = acl.functions.possessionShareContext(
+            coordinator, file_id, account.address).call()
+        if (not eligible or (int(key_epoch), int(version), int(share_index)) !=
+                (int(epoch), int(item['share_version']), int(index)) or derived != (int(x), int(y))):
+            raise ValueError('Local share differs from the authoritative current share')
+        return derived
+    registered = share_proof.functions.getRegisteredPublicShare(file_id, epoch, account.address).call()
+    if bool(registered[0]) and (int(registered[1]), int(registered[2]), int(registered[3]), int(registered[4])) != (
+            int(item['share_version']), int(index), int(derived[0]), int(derived[1])):
+        raise ValueError('Legacy deployment public share differs')
+    return derived
+
+
 def _final_share_files() -> list[Path]:
     if getattr(cfg,'DKG_ATTEMPT_PROTOCOL',0)==1:
         from core.g_dkg_custody import active_share_files
@@ -282,23 +306,9 @@ def process_selected_policy(w3: Web3, account, share_proof, local_shares: dict[t
         return
 
     try:
-        registered = share_proof.functions.getRegisteredPublicShare(file_id, key_epoch, account.address).call()
-        if not bool(registered[0]):
-            print(
-                f"[ShareProof G {cfg.SH_INDEX}] public share not registered for selected policy; "
-                "submitSharePossessionProof will register it in the same transaction."
-            )
-            share_pub = baby_mul(int(item["share"]), BABY_G)
-        elif int(registered[1]) != int(item["share_version"]) or int(registered[2]) != share_index:
-            print(f"[ShareProof G {cfg.SH_INDEX}] registered public share metadata differs for selected policy; waiting.")
-            return
-        else:
-            share_pub = (int(registered[3]), int(registered[4]))
-        if share_pub is None:
-            print(f"[ShareProof G {cfg.SH_INDEX}] could not derive public share for selected policy.")
-            return
+        share_pub = _authenticated_share_public_key(w3, account, share_proof, file_id, key_epoch, share_index, item)
     except Exception as exc:
-        print(f"[ShareProof G {cfg.SH_INDEX}] public share registration check failed: {exc}")
+        print(f"[ShareProof G {cfg.SH_INDEX}] current share authentication failed: {exc}")
         return
 
     try:
@@ -323,16 +333,24 @@ def process_selected_policy(w3: Web3, account, share_proof, local_shares: dict[t
             cfg.ZK_SHARE_POSSESSION_BUILD_DIR, int(item["share"]), share_pub,
             challenge_point, response_point, context_hash, zokrates_bin,
         )
-        _send_tx(
-            w3, account,
-            share_proof.functions.submitSharePossessionProofForBlock(
-                file_id, key_epoch, challenge_block_number,
-                int(challenge_point[0]), int(challenge_point[1]),
-                int(response_point[0]), int(response_point[1]),
-                v2_proof_struct(proof_json),
-            ),
-            f"submitSharePossessionProof epoch={proof_epoch} file={item['data']['fileId'][:18]}",
+        submission = share_proof.functions.submitSharePossessionProofForBlock(
+            file_id, key_epoch, challenge_block_number,
+            int(challenge_point[0]), int(challenge_point[1]),
+            int(response_point[0]), int(response_point[1]), v2_proof_struct(proof_json),
         )
+        if _has_function(share_proof, 'submitVersionedSharePossessionProofForBlock'):
+            # Bind the version used by the prover even if refresh races broadcast.
+            submission = share_proof.functions.submitVersionedSharePossessionProofForBlock(
+                int(item['share_version']), Web3.to_bytes(hexstr=submission._encode_transaction_data()))
+        receipt = _send_tx(w3, account, submission,
+                           f"submitSharePossessionProof epoch={proof_epoch}")
+        if int(receipt.status) != 1:
+            return
+        if _has_function(share_proof, 'getVersionedShareProofRecord'):
+            record = share_proof.functions.getVersionedShareProofRecord(
+                file_id, key_epoch, int(item['share_version']), account.address, proof_epoch).call()
+            if not (bool(record[0]) and bool(record[1])):
+                return  # A persisted invalid verdict is not successful custody.
         _SUBMITTED_EPOCH_SKIP_UNTIL = time.monotonic() + max(60, _SHARE_PROOF_POLL_INTERVAL * 12)
     except Exception as exc:
         print(f"[ShareProof G {cfg.SH_INDEX}] proof submit failed: {exc}")
